@@ -1,0 +1,287 @@
+//@version=5
+indicator("⏰ XAUUSD Time Scalper [Gold Kill Zones]",
+     shorttitle="GoldTime", overlay=true,
+     max_labels_count=500, max_boxes_count=500, max_lines_count=500)
+
+// ═══════════════════════════════════════════════════════════
+//  Pure time-based scalping for XAUUSD (Gold).
+//  Tracks Asian range → Detects liquidity sweeps in London/NY
+//  Kill Zones → Generates BUY/SELL signals.
+//  No technical indicators — purely time & price structure.
+// ═══════════════════════════════════════════════════════════
+
+// ─── INPUTS ────────────────────────────────────────────────
+string GRP1 = "⏰ SESSION TIMES (UTC)"
+int i_asiaStartH   = input.int(23, "Asia Start Hour",       minval=0, maxval=23, group=GRP1, tooltip="23 UTC = 06:00 WIB")
+int i_asiaEndH     = input.int(7,  "Asia End Hour",         minval=0, maxval=23, group=GRP1, tooltip="7 UTC = 14:00 WIB")
+int i_londonStartH = input.int(7,  "London KZ Start",       minval=0, maxval=23, group=GRP1, tooltip="7 UTC = 14:00 WIB")
+int i_londonEndH   = input.int(12, "London KZ End",         minval=0, maxval=23, group=GRP1, tooltip="10 UTC = 17:00 WIB")
+int i_nyStartH     = input.int(12, "NY KZ Start",           minval=0, maxval=23, group=GRP1, tooltip="12 UTC = 19:00 WIB")
+int i_nyEndH       = input.int(16, "NY KZ End",             minval=0, maxval=23, group=GRP1, tooltip="16 UTC = 23:00 WIB")
+
+string GRP2 = "🎯 SIGNAL SETTINGS"
+float i_sweepThreshold  = input.float(1.5, "Sweep Threshold ($)",      minval=0.1, step=0.5, group=GRP2, tooltip="Min distance beyond Asian Range for valid sweep")
+int   i_maxSignals      = input.int(2,     "Max Signals Per Kill Zone", minval=1, maxval=5, group=GRP2)
+bool  i_requireConfirm  = input.bool(true, "Require Confirmation Candle", group=GRP2, tooltip="BUY needs bullish close, SELL needs bearish close")
+
+string GRP3 = "🎨 DISPLAY"
+bool  i_showAsianBox   = input.bool(true, "Show Asian Range Box",     group=GRP3)
+bool  i_showRangeLines = input.bool(true, "Show Asian H/L Lines",     group=GRP3)
+bool  i_showSessionBG  = input.bool(true, "Show Session Backgrounds", group=GRP3)
+bool  i_showSignals    = input.bool(true, "Show BUY/SELL Labels",     group=GRP3)
+bool  i_showSLTP       = input.bool(true, "Show SL/TP Lines",         group=GRP3)
+bool  i_showDashboard  = input.bool(true, "Show Info Dashboard",      group=GRP3)
+
+string GRP4 = "🌈 COLORS"
+color i_asiaBoxFill  = input.color(color.new(#FFD700, 80), "Asian Range Fill",   group=GRP4)
+color i_asiaBoxBdr   = input.color(color.new(#FFD700, 30), "Asian Range Border", group=GRP4)
+color i_asiaLinClr   = input.color(color.new(#FFD700, 50), "Asian H/L Lines",    group=GRP4)
+color i_asiaBG       = input.color(color.new(#78909C, 93), "Asia BG",            group=GRP4)
+color i_londonBG     = input.color(color.new(#1565C0, 90), "London KZ BG",       group=GRP4)
+color i_nyBG         = input.color(color.new(#E65100, 90), "NY KZ BG",           group=GRP4)
+color i_buyColor     = input.color(#00E676, "Buy Color",  group=GRP4)
+color i_sellColor    = input.color(#FF1744, "Sell Color",  group=GRP4)
+
+// ─── UTILITIES ─────────────────────────────────────────────
+isInRange(int h, int s, int e) =>
+    s < e ? (h >= s and h < e) : (h >= s or h < e)
+
+zeroPad(int n) =>
+    n < 10 ? "0" + str.tostring(n) : str.tostring(n)
+
+// ─── SESSION DETECTION ─────────────────────────────────────
+int utcH = hour(time, "UTC")
+int utcM = minute(time, "UTC")
+
+bool inAsia     = isInRange(utcH, i_asiaStartH, i_asiaEndH)
+bool inLondonKZ = isInRange(utcH, i_londonStartH, i_londonEndH)
+bool inNYKZ     = isInRange(utcH, i_nyStartH, i_nyEndH)
+bool inKillZone = inLondonKZ or inNYKZ
+
+bool asiaStart   = inAsia and not inAsia[1]
+bool asiaEnd     = not inAsia and inAsia[1]
+bool londonStart = inLondonKZ and not inLondonKZ[1]
+bool nyStart     = inNYKZ and not inNYKZ[1]
+
+// Session backgrounds
+bgcolor(i_showSessionBG and inAsia     ? i_asiaBG   : na, title="Asia BG")
+bgcolor(i_showSessionBG and inLondonKZ ? i_londonBG : na, title="London KZ BG")
+bgcolor(i_showSessionBG and inNYKZ     ? i_nyBG     : na, title="NY KZ BG")
+
+// ─── ASIAN RANGE TRACKING ─────────────────────────────────
+var float asiaHigh    = na
+var float asiaLow     = na
+var int   asiaBarStart = na
+var bool  rangeReady  = false
+
+if asiaStart
+    asiaHigh     := high
+    asiaLow      := low
+    asiaBarStart := bar_index
+    rangeReady   := false
+
+if inAsia
+    asiaHigh := math.max(nz(asiaHigh, high), high)
+    asiaLow  := math.min(nz(asiaLow, low), low)
+
+if asiaEnd
+    rangeReady := true
+
+// ─── DRAW ASIAN RANGE ─────────────────────────────────────
+var box  _asiaBox    = na
+var line _asiaHighLn = na
+var line _asiaLowLn  = na
+var label _asiaHLbl  = na
+var label _asiaLLbl  = na
+
+if asiaEnd and i_showAsianBox
+    _asiaBox := box.new(asiaBarStart, asiaHigh, bar_index, asiaLow,
+         border_color=i_asiaBoxBdr, bgcolor=i_asiaBoxFill,
+         border_width=2, border_style=line.style_dashed,
+         text="ASIAN RANGE", text_size=size.tiny,
+         text_color=color.new(#FFD700, 40),
+         text_halign=text.align_center, text_valign=text.align_center)
+
+if asiaEnd and i_showRangeLines
+    line.delete(_asiaHighLn)
+    line.delete(_asiaLowLn)
+    label.delete(_asiaHLbl)
+    label.delete(_asiaLLbl)
+    _asiaHighLn := line.new(bar_index, asiaHigh, bar_index + 80, asiaHigh,
+         color=i_asiaLinClr, style=line.style_dotted, width=1)
+    _asiaLowLn := line.new(bar_index, asiaLow, bar_index + 80, asiaLow,
+         color=i_asiaLinClr, style=line.style_dotted, width=1)
+    _asiaHLbl := label.new(bar_index + 82, asiaHigh,
+         "Asia H: " + str.tostring(asiaHigh, "#.##"),
+         style=label.style_none, textcolor=color.new(#FFD700, 30), size=size.tiny)
+    _asiaLLbl := label.new(bar_index + 82, asiaLow,
+         "Asia L: " + str.tostring(asiaLow, "#.##"),
+         style=label.style_none, textcolor=color.new(#FFD700, 30), size=size.tiny)
+
+// ─── SIGNAL DETECTION ─────────────────────────────────────
+var int  ldnBuyC  = 0,  var int  ldnSellC  = 0
+var int  nyBuyC   = 0,  var int  nySellC   = 0
+var bool sweptHi  = false, var bool sweptLo = false
+var float sweepHiLvl = na, var float sweepLoLvl = na
+
+if londonStart
+    ldnBuyC := 0, ldnSellC := 0
+    sweptHi := false, sweptLo := false
+    sweepHiLvl := na, sweepLoLvl := na
+
+if nyStart
+    nyBuyC := 0, nySellC := 0
+
+// Detect sweeps during Kill Zones
+if inKillZone and rangeReady
+    if high > asiaHigh + i_sweepThreshold
+        sweptHi := true
+        sweepHiLvl := math.max(nz(sweepHiLvl, high), high)
+    if low < asiaLow - i_sweepThreshold
+        sweptLo := true
+        sweepLoLvl := math.min(nz(sweepLoLvl, low), low)
+
+// Signal counts for current KZ
+int curBuyC  = inLondonKZ ? ldnBuyC : nyBuyC
+int curSellC = inLondonKZ ? ldnSellC : nySellC
+
+// Confirmation candle check
+bool bullBar = i_requireConfirm ? (close > open) : true
+bool bearBar = i_requireConfirm ? (close < open) : true
+
+// BUY: Swept below Asian Low → reversed back above
+bool multiBarBuy = sweptLo and close > asiaLow and bullBar
+bool singleBarBuy = low < (asiaLow - i_sweepThreshold) and close > asiaLow and bullBar
+bool buySignal = inKillZone and rangeReady and i_showSignals
+     and (multiBarBuy or singleBarBuy)
+     and curBuyC < i_maxSignals
+
+// SELL: Swept above Asian High → reversed back below
+bool multiBarSell = sweptHi and close < asiaHigh and bearBar
+bool singleBarSell = high > (asiaHigh + i_sweepThreshold) and close < asiaHigh and bearBar
+bool sellSignal = inKillZone and rangeReady and i_showSignals
+     and (multiBarSell or singleBarSell)
+     and curSellC < i_maxSignals
+
+// Update counts & reset sweep flags
+if buySignal
+    if inLondonKZ
+        ldnBuyC += 1
+    if inNYKZ
+        nyBuyC += 1
+    sweptLo := false
+
+if sellSignal
+    if inLondonKZ
+        ldnSellC += 1
+    if inNYKZ
+        nySellC += 1
+    sweptHi := false
+
+// ─── DRAW SIGNALS ─────────────────────────────────────────
+plotshape(buySignal, "BUY", shape.labelup, location.belowbar,
+     color=i_buyColor, size=size.large, text="BUY", textcolor=color.white)
+plotshape(sellSignal, "SELL", shape.labeldown, location.abovebar,
+     color=i_sellColor, size=size.large, text="SELL", textcolor=color.white)
+
+// SL/TP suggestion lines
+float atrOffset = ta.atr(14)
+if buySignal and i_showSLTP
+    float sl = not na(sweepLoLvl) ? sweepLoLvl : asiaLow - i_sweepThreshold
+    line.new(bar_index, sl, bar_index + 20, sl,
+         color=color.new(i_sellColor, 50), style=line.style_dashed, width=1)
+    line.new(bar_index, asiaHigh, bar_index + 20, asiaHigh,
+         color=color.new(i_buyColor, 50), style=line.style_dashed, width=1)
+    label.new(bar_index + 22, sl, "SL",
+         style=label.style_none, textcolor=i_sellColor, size=size.tiny)
+    label.new(bar_index + 22, asiaHigh, "TP1",
+         style=label.style_none, textcolor=i_buyColor, size=size.tiny)
+
+if sellSignal and i_showSLTP
+    float sl = not na(sweepHiLvl) ? sweepHiLvl : asiaHigh + i_sweepThreshold
+    line.new(bar_index, sl, bar_index + 20, sl,
+         color=color.new(i_sellColor, 50), style=line.style_dashed, width=1)
+    line.new(bar_index, asiaLow, bar_index + 20, asiaLow,
+         color=color.new(i_buyColor, 50), style=line.style_dashed, width=1)
+    label.new(bar_index + 22, sl, "SL",
+         style=label.style_none, textcolor=i_sellColor, size=size.tiny)
+    label.new(bar_index + 22, asiaLow, "TP1",
+         style=label.style_none, textcolor=i_buyColor, size=size.tiny)
+
+// Session start labels
+if londonStart
+    label.new(bar_index, high + atrOffset * 1.5, "LONDON KZ",
+         style=label.style_none, textcolor=color.new(#42A5F5, 30), size=size.small)
+if nyStart
+    label.new(bar_index, high + atrOffset * 1.5, "NY KZ",
+         style=label.style_none, textcolor=color.new(#FF7043, 30), size=size.small)
+
+// ─── INFO DASHBOARD ───────────────────────────────────────
+if i_showDashboard and barstate.islast
+    var table dash = table.new(position.top_right, 2, 8,
+         bgcolor=color.new(#0D1B2A, 5), border_width=1,
+         border_color=color.new(#1B2838, 20),
+         frame_width=2, frame_color=color.new(#E94560, 40))
+
+    // Title
+    table.cell(dash, 0, 0, "⏰ GOLD TIME SCALPER", text_color=#E94560,
+         text_size=size.small, bgcolor=color.new(#1B2838, 5))
+    table.cell(dash, 1, 0, "v2.0", text_color=color.new(#E94560, 50),
+         text_size=size.tiny, bgcolor=color.new(#1B2838, 5))
+
+    // Session
+    string sName = inAsia ? "ASIA (Ranging)" : inLondonKZ ? "LONDON KILL ZONE" : inNYKZ ? "NY KILL ZONE" : "OFF SESSION"
+    color  sClr  = inAsia ? #78909C : inLondonKZ ? #42A5F5 : inNYKZ ? #FF7043 : #424242
+    table.cell(dash, 0, 1, "Session", text_color=#8892B0, text_size=size.tiny)
+    table.cell(dash, 1, 1, sName, text_color=sClr, text_size=size.tiny)
+
+    // Strategy
+    string strat = inAsia ? "Mark H/L Range" : inLondonKZ ? "Wait Sweep → Entry" : inNYKZ ? "Continuation/Reversal" : "No Trading"
+    table.cell(dash, 0, 2, "Action", text_color=#8892B0, text_size=size.tiny)
+    table.cell(dash, 1, 2, strat, text_color=#CCD6F6, text_size=size.tiny)
+
+    // Asia High / Low
+    table.cell(dash, 0, 3, "Asia High", text_color=#8892B0, text_size=size.tiny)
+    table.cell(dash, 1, 3, rangeReady or inAsia ? str.tostring(asiaHigh, "#.##") : "—",
+         text_color=#FFD700, text_size=size.tiny)
+    table.cell(dash, 0, 4, "Asia Low", text_color=#8892B0, text_size=size.tiny)
+    table.cell(dash, 1, 4, rangeReady or inAsia ? str.tostring(asiaLow, "#.##") : "—",
+         text_color=#FFD700, text_size=size.tiny)
+
+    // Range size
+    float rng = (rangeReady or inAsia) and not na(asiaHigh) and not na(asiaLow) ? asiaHigh - asiaLow : na
+    table.cell(dash, 0, 5, "Range", text_color=#8892B0, text_size=size.tiny)
+    table.cell(dash, 1, 5, not na(rng) ? "$" + str.tostring(rng, "#.##") : "—",
+         text_color=#CCD6F6, text_size=size.tiny)
+
+    // Sweep status
+    string swSt = sweptHi and sweptLo ? "Both Sides!" : sweptHi ? "High Swept" : sweptLo ? "Low Swept" : "No Sweep"
+    color  swCl = sweptHi or sweptLo ? #FFD700 : #555555
+    table.cell(dash, 0, 6, "Sweep", text_color=#8892B0, text_size=size.tiny)
+    table.cell(dash, 1, 6, swSt, text_color=swCl, text_size=size.tiny)
+
+    // TF warning + UTC time
+    int tfMins = timeframe.in_seconds() / 60
+    string tfW = tfMins > 240 ? "⚠️ TF too high" : tfMins > 60 ? "⚡ May miss" : "✅ OK"
+    color  tfC = tfMins > 240 ? #FF1744 : tfMins > 60 ? #FFD740 : #00E676
+    table.cell(dash, 0, 7, "TF / UTC", text_color=#8892B0, text_size=size.tiny)
+    table.cell(dash, 1, 7, tfW + "  " + zeroPad(utcH) + ":" + zeroPad(utcM),
+         text_color=tfC, text_size=size.tiny)
+
+// ─── ALERTS ───────────────────────────────────────────────
+alertcondition(buySignal,   "BUY Signal",  "GOLD TIME SCALPER: BUY — Asian Low swept & reversed")
+alertcondition(sellSignal,  "SELL Signal", "GOLD TIME SCALPER: SELL — Asian High swept & reversed")
+alertcondition(londonStart, "London KZ",   "London Kill Zone started — Watch for sweeps!")
+alertcondition(nyStart,     "NY KZ",       "NY Kill Zone started!")
+
+// ═══════════════════════════════════════════════════════════
+//  HOW TO USE:
+//  1. ASIA session → Range terbentuk (kotak kuning)
+//  2. LONDON KZ    → Tunggu harga sweep H/L Asia
+//  3. Sweep terjadi + reversal candle → Muncul BUY/SELL
+//  4. SL di titik sweep extreme, TP di sisi lain range
+//  5. NY KZ        → Bisa continuation atau reversal
+//
+//  RECOMMENDED TF: 1M, 5M, 15M, 30M, 1H
+//  ⚠️ TF 4H+ bisa kehilangan boundary sesi
+// ═══════════════════════════════════════════════════════════
