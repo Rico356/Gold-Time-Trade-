@@ -1,0 +1,304 @@
+//@version=5
+indicator("🔮 Gold Time Predictor [XAUUSD Forecast]",
+     shorttitle="GoldPredict", overlay=true,
+     max_labels_count=500, max_boxes_count=500, max_lines_count=500)
+
+// ═══════════════════════════════════════════════════════════
+//  PREDICTIVE time-based indicator for XAUUSD.
+//  Analyzes N days of historical price per hour,
+//  calculates BUY/SELL probability, then PREDICTS
+//  future hours with BUY/SELL/NEUTRAL forecast.
+//  Pure time analysis — no technical indicators.
+// ═══════════════════════════════════════════════════════════
+
+// ─── INPUTS ────────────────────────────────────────────
+string G1 = "📊 ANALYSIS SETTINGS"
+int    i_lookback   = input.int(30, "Lookback Days", minval=5, maxval=200, group=G1,
+     tooltip="Jumlah hari kalender untuk analisis statistik")
+float  i_threshold  = input.float(58.0, "Signal Threshold (%)", minval=51, maxval=85, step=1, group=G1,
+     tooltip="Probabilitas minimum untuk muncul sinyal BUY/SELL")
+int    i_minSamples = input.int(8, "Min Sample Size", minval=3, maxval=50, group=G1,
+     tooltip="Jumlah minimum data per jam agar prediksi valid")
+bool   i_filterDOW  = input.bool(false, "Filter Hari Tertentu", group=G1)
+string i_dowName    = input.string("Monday", "Hari", group=G1,
+     options=["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"])
+
+string G2 = "🔮 PREDICTION DISPLAY"
+int    i_forecastH  = input.int(12, "Forecast Hours Ahead", minval=1, maxval=24, group=G2)
+bool   i_showFuture = input.bool(true, "Show Future Predictions", group=G2)
+bool   i_showCurr   = input.bool(true, "Show Current Hour Signal", group=G2)
+bool   i_showZones  = input.bool(true, "Show Prediction BG Zones", group=G2)
+bool   i_showTable  = input.bool(true, "Show 24h Forecast Table", group=G2)
+
+string G3 = "🎨 COLORS"
+color  i_buyClr     = input.color(#00E676, "Buy", group=G3)
+color  i_sellClr    = input.color(#FF1744, "Sell", group=G3)
+color  i_neutClr    = input.color(#78909C, "Neutral", group=G3)
+
+// ─── UTILITIES ─────────────────────────────────────────
+zeroPad(int n) => n < 10 ? "0" + str.tostring(n) : str.tostring(n)
+
+int targetDOW = i_dowName == "Sunday" ? dayofweek.sunday :
+     i_dowName == "Monday" ? dayofweek.monday :
+     i_dowName == "Tuesday" ? dayofweek.tuesday :
+     i_dowName == "Wednesday" ? dayofweek.wednesday :
+     i_dowName == "Thursday" ? dayofweek.thursday :
+     i_dowName == "Friday" ? dayofweek.friday : dayofweek.saturday
+
+// ─── TIME & FILTER ────────────────────────────────────
+int utcH = hour(time, "UTC")
+int utcM = minute(time, "UTC")
+int MS_DAY = 86400000
+
+bool inLookback = time >= (timenow - i_lookback * MS_DAY)
+bool dowOK      = not i_filterDOW or dayofweek(time, "UTC") == targetDOW
+bool shouldCount = inLookback and dowOK
+
+// Detect new hour (avoid counting same hour multiple times on low TF)
+bool newHour = ta.change(time("60")) != 0 or timeframe.in_seconds() >= 3600
+
+// ─── STATISTICS ARRAYS (24 hours) ─────────────────────
+var float[] bullC    = array.new_float(24, 0.0)
+var float[] bearC    = array.new_float(24, 0.0)
+var float[] totalC   = array.new_float(24, 0.0)
+var float[] sumMove  = array.new_float(24, 0.0)
+
+// Accumulate per-bar statistics
+if shouldCount and newHour
+    float mv = close - open
+    int h = utcH
+    array.set(totalC, h, array.get(totalC, h) + 1)
+    array.set(sumMove, h, array.get(sumMove, h) + math.abs(mv))
+    if mv > 0
+        array.set(bullC, h, array.get(bullC, h) + 1)
+    else if mv < 0
+        array.set(bearC, h, array.get(bearC, h) + 1)
+
+// ─── PREDICTION LOGIC ─────────────────────────────────
+// Get stats for any hour
+getTotal(int h)  => array.get(totalC, h)
+getBullP(int h)  => getTotal(h) > 0 ? array.get(bullC, h) / getTotal(h) * 100 : 50.0
+getBearP(int h)  => getTotal(h) > 0 ? array.get(bearC, h) / getTotal(h) * 100 : 50.0
+getAvgMv(int h)  => getTotal(h) > 0 ? array.get(sumMove, h) / getTotal(h) : 0.0
+isValid(int h)   => getTotal(h) >= i_minSamples
+
+isBuyHour(int h)  => isValid(h) and getBullP(h) >= i_threshold
+isSellHour(int h) => isValid(h) and getBearP(h) >= i_threshold
+
+// Current hour prediction
+bool curBuy  = isBuyHour(utcH)
+bool curSell = isSellHour(utcH)
+
+// ─── BACKGROUND PREDICTION ZONES ──────────────────────
+color predBG = curBuy ? color.new(i_buyClr, 92) :
+               curSell ? color.new(i_sellClr, 92) : na
+bgcolor(i_showZones and isValid(utcH) ? predBG : na, title="Prediction Zone")
+
+// ─── CURRENT HOUR SIGNAL LABEL ────────────────────────
+if i_showCurr and newHour and barstate.isconfirmed
+    float atr = ta.atr(14)
+    if curBuy
+        label.new(bar_index, low - atr * 0.5,
+             "BUY " + str.tostring(getBullP(utcH), "#.0") + "%",
+             style=label.style_label_up, color=i_buyClr,
+             textcolor=color.white, size=size.normal)
+    else if curSell
+        label.new(bar_index, high + atr * 0.5,
+             "SELL " + str.tostring(getBearP(utcH), "#.0") + "%",
+             style=label.style_label_down, color=i_sellClr,
+             textcolor=color.white, size=size.normal)
+
+// ─── FUTURE PROJECTIONS ──────────────────────────────
+if barstate.islast and i_showFuture
+    float bph = 3600.0 / timeframe.in_seconds()
+
+    for i = 1 to i_forecastH
+        int fH     = (utcH + i) % 24
+        int wibH   = (fH + 7) % 24
+        int barOff = math.round(i * bph)
+        string tStr = zeroPad(wibH) + ":00 WIB"
+
+        bool fBuy  = isBuyHour(fH)
+        bool fSell = isSellHour(fH)
+
+        // Prediction zone boxes
+        int boxStart = math.round((i - 1) * bph) + 1
+        int boxEnd   = math.round(i * bph)
+
+        if fBuy
+            box.new(bar_index + boxStart, close * 1.0008,
+                 bar_index + boxEnd, close * 0.9992,
+                 bgcolor=color.new(i_buyClr, 88),
+                 border_color=color.new(i_buyClr, 60), border_width=1)
+            label.new(bar_index + barOff, close * 1.001,
+                 "🔮 BUY\n" + tStr + "\n" +
+                 str.tostring(getBullP(fH), "#.0") + "%",
+                 style=label.style_label_down,
+                 color=color.new(i_buyClr, 20),
+                 textcolor=color.white, size=size.small)
+        else if fSell
+            box.new(bar_index + boxStart, close * 1.0008,
+                 bar_index + boxEnd, close * 0.9992,
+                 bgcolor=color.new(i_sellClr, 88),
+                 border_color=color.new(i_sellClr, 60), border_width=1)
+            label.new(bar_index + barOff, close * 0.999,
+                 "🔮 SELL\n" + tStr + "\n" +
+                 str.tostring(getBearP(fH), "#.0") + "%",
+                 style=label.style_label_up,
+                 color=color.new(i_sellClr, 20),
+                 textcolor=color.white, size=size.small)
+        else if isValid(fH)
+            label.new(bar_index + barOff, close,
+                 "—\n" + tStr,
+                 style=label.style_label_center,
+                 color=color.new(i_neutClr, 70),
+                 textcolor=color.white, size=size.tiny)
+
+// ─── 24H FORECAST TABLE ─────────────────────────────
+if i_showTable and barstate.islast
+    var table ft = table.new(position.bottom_right, 6, 27,
+         bgcolor=color.new(#0D1B2A, 5), border_width=1,
+         border_color=color.new(#1B2838, 30),
+         frame_width=2, frame_color=color.new(#E94560, 40))
+
+    // Header
+    table.cell(ft, 0, 0, "UTC",  text_color=#E94560, text_size=size.tiny, bgcolor=color.new(#1B2838, 0))
+    table.cell(ft, 1, 0, "WIB",  text_color=#E94560, text_size=size.tiny, bgcolor=color.new(#1B2838, 0))
+    table.cell(ft, 2, 0, "Pred", text_color=#E94560, text_size=size.tiny, bgcolor=color.new(#1B2838, 0))
+    table.cell(ft, 3, 0, "Prob", text_color=#E94560, text_size=size.tiny, bgcolor=color.new(#1B2838, 0))
+    table.cell(ft, 4, 0, "Avg$", text_color=#E94560, text_size=size.tiny, bgcolor=color.new(#1B2838, 0))
+    table.cell(ft, 5, 0, "N",    text_color=#E94560, text_size=size.tiny, bgcolor=color.new(#1B2838, 0))
+
+    // Find best hours
+    float bestBP = 0.0
+    int   bestBH = -1
+    float bestSP = 0.0
+    int   bestSH = -1
+
+    for h = 0 to 23
+        if isValid(h)
+            if getBullP(h) > bestBP
+                bestBP := getBullP(h)
+                bestBH := h
+            if getBearP(h) > bestSP
+                bestSP := getBearP(h)
+                bestSH := h
+
+    // Data rows
+    for h = 0 to 23
+        int row = h + 1
+        int wib = (h + 7) % 24
+        float bp = getBullP(h)
+        float sp = getBearP(h)
+        float am = getAvgMv(h)
+        float t  = getTotal(h)
+        bool valid = isValid(h)
+
+        bool bHour = valid and bp >= i_threshold
+        bool sHour = valid and sp >= i_threshold
+        bool isCur = h == utcH
+        bool isBest = h == bestBH or h == bestSH
+
+        string sig  = not valid ? "?" : bHour ? "▲ BUY" : sHour ? "▼ SELL" : "—"
+        float  prob = bHour ? bp : sHour ? sp : math.max(bp, sp)
+        color  sClr = bHour ? i_buyClr : sHour ? i_sellClr : i_neutClr
+        color  rBG  = isCur ? color.new(#FFD700, 80) : color.new(#0D1B2A, 5)
+
+        string utcStr = zeroPad(h) + ":00"
+        if isBest
+            utcStr := utcStr + " ⭐"
+
+        table.cell(ft, 0, row, utcStr, text_color=isCur ? #FFD700 : #8892B0, text_size=size.tiny, bgcolor=rBG)
+        table.cell(ft, 1, row, zeroPad(wib) + ":00", text_color=isCur ? #FFD700 : #8892B0, text_size=size.tiny, bgcolor=rBG)
+        table.cell(ft, 2, row, sig, text_color=sClr, text_size=size.tiny, bgcolor=rBG)
+        table.cell(ft, 3, row, str.tostring(prob, "#.0") + "%", text_color=sClr, text_size=size.tiny, bgcolor=rBG)
+        table.cell(ft, 4, row, "$" + str.tostring(am, "#.#"), text_color=#CCD6F6, text_size=size.tiny, bgcolor=rBG)
+        table.cell(ft, 5, row, str.tostring(t, "#"), text_color=#555555, text_size=size.tiny, bgcolor=rBG)
+
+    // Summary row
+    string sumTxt = "Best BUY: " + (bestBH >= 0 ? zeroPad(bestBH) + " UTC (" + str.tostring(bestBP, "#.0") + "%)" : "—")
+    sumTxt += "  |  Best SELL: " + (bestSH >= 0 ? zeroPad(bestSH) + " UTC (" + str.tostring(bestSP, "#.0") + "%)" : "—")
+    table.cell(ft, 0, 25, sumTxt, text_color=#FFD700, text_size=size.tiny,
+         bgcolor=color.new(#1B2838, 0))
+    table.merge_cells(ft, 0, 25, 5, 25)
+
+    // Lookback info
+    string infoTxt = "📊 " + str.tostring(i_lookback) + "d lookback | Threshold: " + str.tostring(i_threshold, "#") + "% | Min N: " + str.tostring(i_minSamples)
+    if i_filterDOW
+        infoTxt += " | Day: " + i_dowName
+    table.cell(ft, 0, 26, infoTxt, text_color=#555555, text_size=size.tiny,
+         bgcolor=color.new(#1B2838, 0))
+    table.merge_cells(ft, 0, 26, 5, 26)
+
+// ─── INFO DASHBOARD (Top Right) ──────────────────────
+if barstate.islast
+    var table db = table.new(position.top_right, 2, 5,
+         bgcolor=color.new(#0D1B2A, 5), border_width=1,
+         border_color=color.new(#1B2838, 30),
+         frame_width=2, frame_color=color.new(#E94560, 40))
+
+    table.cell(db, 0, 0, "🔮 GOLD PREDICTOR", text_color=#E94560, text_size=size.small,
+         bgcolor=color.new(#1B2838, 0))
+    table.cell(db, 1, 0, "v2", text_color=color.new(#E94560, 50), text_size=size.tiny,
+         bgcolor=color.new(#1B2838, 0))
+
+    // Current time
+    int wibNow = (utcH + 7) % 24
+    table.cell(db, 0, 1, "Now", text_color=#8892B0, text_size=size.tiny)
+    table.cell(db, 1, 1, zeroPad(wibNow) + ":" + zeroPad(utcM) + " WIB",
+         text_color=#CCD6F6, text_size=size.tiny)
+
+    // Current prediction
+    string cpTxt = curBuy ? "▲ BUY (" + str.tostring(getBullP(utcH), "#.0") + "%)" :
+                   curSell ? "▼ SELL (" + str.tostring(getBearP(utcH), "#.0") + "%)" :
+                   "— NEUTRAL"
+    color cpClr = curBuy ? i_buyClr : curSell ? i_sellClr : i_neutClr
+    table.cell(db, 0, 2, "Prediction", text_color=#8892B0, text_size=size.tiny)
+    table.cell(db, 1, 2, cpTxt, text_color=cpClr, text_size=size.tiny)
+
+    // Next signal
+    string nxTxt = "—"
+    color  nxClr = i_neutClr
+    for i = 1 to 24
+        int nh = (utcH + i) % 24
+        if isBuyHour(nh)
+            int nwib = (nh + 7) % 24
+            nxTxt := "▲ BUY @ " + zeroPad(nwib) + ":00 WIB (" + str.tostring(getBullP(nh), "#.0") + "%)"
+            nxClr := i_buyClr
+            break
+        if isSellHour(nh)
+            int nwib = (nh + 7) % 24
+            nxTxt := "▼ SELL @ " + zeroPad(nwib) + ":00 WIB (" + str.tostring(getBearP(nh), "#.0") + "%)"
+            nxClr := i_sellClr
+            break
+    table.cell(db, 0, 3, "Next Signal", text_color=#8892B0, text_size=size.tiny)
+    table.cell(db, 1, 3, nxTxt, text_color=nxClr, text_size=size.tiny)
+
+    // TF warning
+    int tfMin = timeframe.in_seconds() / 60
+    string tfW = tfMin > 240 ? "⚠️ TF terlalu tinggi!" : tfMin > 60 ? "⚡ Kurang presisi" : "✅ OK"
+    color  tfC = tfMin > 240 ? #FF1744 : tfMin > 60 ? #FFD740 : #00E676
+    table.cell(db, 0, 4, "Timeframe", text_color=#8892B0, text_size=size.tiny)
+    table.cell(db, 1, 4, tfW, text_color=tfC, text_size=size.tiny)
+
+// ─── ALERTS ──────────────────────────────────────────
+alertcondition(curBuy and newHour, "🟢 Predicted BUY",
+     "GOLD PREDICTOR: BUY predicted for current hour based on time statistics")
+alertcondition(curSell and newHour, "🔴 Predicted SELL",
+     "GOLD PREDICTOR: SELL predicted for current hour based on time statistics")
+
+// ═══════════════════════════════════════════════════════════
+//  CARA PAKAI:
+//  1. Pasang di chart XAUUSD (TF 5m - 1H recommended)
+//  2. Indikator menganalisis N hari kebelakang
+//  3. Tabel 24 jam menunjukkan probabilitas BUY/SELL per jam
+//  4. Label 🔮 di depan chart = prediksi jam-jam mendatang
+//  5. ⭐ = jam terbaik untuk BUY/SELL
+//  6. Bisa filter berdasarkan hari (Senin vs Jumat beda pola)
+//
+//  LOGIKA:
+//  - Hitung berapa kali harga NAIK vs TURUN di setiap jam
+//  - Jika naik > threshold% → Prediksi BUY di jam itu
+//  - Jika turun > threshold% → Prediksi SELL di jam itu
+//  - Pure statistik waktu, tanpa indikator teknikal
+// ═══════════════════════════════════════════════════════════
